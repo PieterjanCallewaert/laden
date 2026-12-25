@@ -1,8 +1,8 @@
 // Controle 12 nov: handmatig gestart via wijziging.
 // Haalt de Belgische day-ahead kwartierprijzen (EUR/MWh) op voor vandaag en morgen
 // en bewaart ze in data/prices.json. Draait automatisch via GitHub Actions.
-// Bron 1: energy-charts.info (Fraunhofer ISE, geen sleutel nodig).
-// Bron 2 (reserve, enkel als ENTSOE_TOKEN is ingesteld): ENTSO-E Transparency Platform.
+// Bron: ENTSO-E Transparency Platform (secret ENTSOE_TOKEN).
+// Enkel zolang die secret ontbreekt: energy-charts.info (Fraunhofer ISE, geen sleutel nodig).
 import { readFileSync, writeFileSync } from "node:fs";
 
 const TZ = "Europe/Brussels";
@@ -80,10 +80,12 @@ async function fromEnergyCharts(from, to) {
 }
 async function fromEntsoe(from, to, token) {
   const f = (d) => d.replaceAll("-", "") + "0000";
-  const u = `https://web-api.tp.entsoe.eu/api?documentType=A44&in_Domain=10YBE----------2&out_Domain=10YBE----------2&periodStart=${f(addDays(from, -1))}&periodEnd=${f(addDays(to, 1))}&securityToken=${token}`;
+  const u = `https://web-api.tp.entsoe.eu/api?documentType=A44&contract_MarketAgreement.type=A01&in_Domain=10YBE----------2&out_Domain=10YBE----------2&periodStart=${f(addDays(from, -1))}&periodEnd=${f(addDays(to, 1))}&securityToken=${token}`;
   const r = await fetch(u, { signal: AbortSignal.timeout(30000) });
   if (!r.ok) throw new Error("ENTSO-E: HTTP " + r.status);
-  return parseEntsoe(await r.text());
+  const xml = await r.text(), points = parseEntsoe(xml);
+  if (!points.length) throw new Error("ENTSO-E: geen prijzen ontvangen. " + ((xml.match(/<text>([^<]*)<\/text>/) || [])[1] || "").slice(0, 200));
+  return points;
 }
 
 async function main() {
@@ -96,18 +98,17 @@ async function main() {
 
   let days = {}, source = null;
   const errors = [];
+  const token = (process.env.ENTSOE_TOKEN || "").trim();
   try {
-    days = toDays(await fromEnergyCharts(addDays(today, -KEEP - 1), addDays(tomorrow, 1)), wanted);
-    if (Object.keys(days).length) source = "energy-charts.info (Fraunhofer ISE; data: ENTSO-E / EPEX Spot)";
+    if (token) {
+      days = toDays(await fromEntsoe(addDays(today, -KEEP), tomorrow, token), wanted);
+      if (Object.keys(days).length) source = "ENTSO-E Transparency Platform";
+    } else {
+      errors.push("ENTSOE_TOKEN ontbreekt, energy-charts gebruikt");
+      days = toDays(await fromEnergyCharts(addDays(today, -KEEP - 1), addDays(tomorrow, 1)), wanted);
+      if (Object.keys(days).length) source = "energy-charts.info (Fraunhofer ISE; data: ENTSO-E / EPEX Spot)";
+    }
   } catch (e) { errors.push(String(e.message || e)); }
-
-  const token = process.env.ENTSOE_TOKEN;
-  if (token && !(days[today] && (days[tomorrow] || !afterPublication(now)))) {
-    try {
-      const d2 = toDays(await fromEntsoe(addDays(today, -KEEP), tomorrow, token), wanted);
-      for (const d of wanted) if (!days[d] && d2[d]) { days[d] = d2[d]; source = source ? source + " + ENTSO-E" : "ENTSO-E Transparency Platform"; }
-    } catch (e) { errors.push(String(e.message || e)); }
-  }
 
   // Nooit goede gegevens overschrijven met niets.
   const merged = {};
@@ -121,10 +122,6 @@ async function main() {
     console.log("data/prices.json bijgewerkt.");
   }
   if (!merged[today]) { console.error("Geen volledige prijzen voor vandaag gevonden."); process.exit(1); }
-}
-function afterPublication(now) {
-  const h = +new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" }).format(new Date(now * 1000));
-  return h >= 13;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) main().catch((e) => { console.error(e); process.exit(1); });
