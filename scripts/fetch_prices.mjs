@@ -2,7 +2,8 @@
 // Haalt de Belgische day-ahead kwartierprijzen (EUR/MWh) op voor vandaag en morgen
 // en bewaart ze in data/prices.json. Draait automatisch via GitHub Actions.
 // Bron: ENTSO-E Transparency Platform (secret ENTSOE_TOKEN).
-// Enkel zolang die secret ontbreekt: energy-charts.info (Fraunhofer ISE, geen sleutel nodig).
+// Reserve: energy-charts.info (Fraunhofer ISE, geen sleutel nodig), als de secret ontbreekt, ENTSO-E faalt,
+// of de prijzen van morgen na 14 uur nog niet (volledig) bij ENTSO-E staan.
 import { readFileSync, writeFileSync } from "node:fs";
 
 const TZ = "Europe/Brussels";
@@ -15,7 +16,7 @@ const addDays = (d, n) => { const x = new Date(d + "T12:00:00Z"); x.setUTCDate(x
 const round2 = (v) => Math.round(v * 100) / 100;
 
 // Zet een lijst [unix, prijs] om naar volledige kwartieren per Brusselse dag.
-export function toDays(points, wanted) {
+export function toDays(points, wanted, warn = () => {}) {
   points = points.filter((p) => p[1] != null && isFinite(p[1])).sort((a, b) => a[0] - b[0]);
   const out = [];
   for (let i = 0; i < points.length; i++) {
@@ -39,7 +40,10 @@ export function toDays(points, wanted) {
     const gapless = s.every((x, i) => i === 0 || x[0] - s[i - 1][0] === Q);
     const startsAtMidnight = bxlDate(s[0][0] - Q) !== d;
     const endsAtMidnight = bxlDate(s[s.length - 1][0] + Q) !== d;
-    if (!(gapless && startsAtMidnight && endsAtMidnight && s.length >= 92 && s.length <= 100)) delete days[d];
+    if (!(gapless && startsAtMidnight && endsAtMidnight && s.length >= 92 && s.length <= 100)) {
+      warn(`${d} onvolledig (${s.length} kwartieren), niet gebruikt`);
+      delete days[d];
+    }
   }
   return days;
 }
@@ -99,16 +103,29 @@ async function main() {
   let days = {}, source = null;
   const errors = [];
   const token = (process.env.ENTSOE_TOKEN || "").trim();
-  try {
-    if (token) {
-      days = toDays(await fromEntsoe(addDays(today, -KEEP), tomorrow, token), wanted);
+  const warnFor = (name) => (m) => errors.push(name + ": " + m);
+  if (token) {
+    try {
+      days = toDays(await fromEntsoe(addDays(today, -KEEP), tomorrow, token), wanted, warnFor("ENTSO-E"));
       if (Object.keys(days).length) source = "ENTSO-E Transparency Platform";
-    } else {
-      errors.push("ENTSOE_TOKEN ontbreekt, energy-charts gebruikt");
-      days = toDays(await fromEnergyCharts(addDays(today, -KEEP - 1), addDays(tomorrow, 1)), wanted);
-      if (Object.keys(days).length) source = "energy-charts.info (Fraunhofer ISE; data: ENTSO-E / EPEX Spot)";
-    }
-  } catch (e) { errors.push(String(e.message || e)); }
+    } catch (e) { errors.push(String(e.message || e)); }
+  } else errors.push("ENTSOE_TOKEN ontbreekt");
+
+  // Reservebron: vult enkel dagen aan die nog nergens volledig staan.
+  const hour = +new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" }).format(new Date(now * 1000));
+  const has = (d) => days[d] || (old.days && old.days[d]);
+  if (!token || !has(today) || (hour >= 14 && !has(tomorrow))) {
+    try {
+      const extra = toDays(await fromEnergyCharts(addDays(today, -KEEP - 1), addDays(tomorrow, 1)), wanted, warnFor("energy-charts"));
+      const added = Object.keys(extra).filter((d) => !has(d));
+      for (const d of added) days[d] = extra[d];
+      if (added.length) {
+        const label = "energy-charts.info (Fraunhofer ISE; data: ENTSO-E / EPEX Spot)";
+        source = source ? source + " + " + label : label;
+        console.log("Reservebron energy-charts vulde aan: " + added.join(", "));
+      }
+    } catch (e) { errors.push(String(e.message || e)); }
+  }
 
   // Nooit goede gegevens overschrijven met niets.
   const merged = {};
