@@ -117,11 +117,15 @@ function demoDay(day) {
     out.push({ t: ms, p: Math.round(p * 10) / 10 }); ms += QMS; }
   return out;
 }
-async function getJSON(u) { var r = await fetch(u + "?t=" + Date.now(), { cache: "no-store" }); if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }
+/* een verzoek dat blijft hangen mag de grafiek nooit blokkeren */
+async function fetchJSON(u, ms) {
+  var c = new AbortController(), t = setTimeout(function () { c.abort(); }, ms);
+  try { var r = await fetch(u, { cache: "no-store", signal: c.signal }); if (!r.ok) throw new Error("HTTP " + r.status); return await r.json(); }
+  finally { clearTimeout(t); }
+}
+function getJSON(u) { return fetchJSON(u + "?t=" + Date.now(), 8000); }
 async function directDay(day) {
-  var r = await fetch("https://api.energy-charts.info/price?bzn=BE&start=" + day + "&end=" + addDays(day, 1), { cache: "no-store" });
-  if (!r.ok) throw new Error("HTTP " + r.status);
-  var j = await r.json(), s = [];
+  var j = await fetchJSON("https://api.energy-charts.info/price?bzn=BE&start=" + day + "&end=" + addDays(day, 1), 10000), s = [];
   for (var i = 0; i < j.unix_seconds.length; i++) { var ms = j.unix_seconds[i] * 1000; if (j.price[i] != null && bxl(ms).date === day) s.push({ t: ms, p: j.price[i] }); }
   if (s.length > 1 && s[1].t - s[0].t >= 3500000) { var ex = []; s.forEach(function (x) { for (var k = 0; k < 4; k++) ex.push({ t: x.t + k * QMS, p: x.p }); }); s = ex; }
   if (s.length < 92) throw new Error("onvolledig"); return s;
@@ -135,6 +139,8 @@ async function load() {
   var days = {};
   try { var p = await getJSON("data/prices.json"); days = setDays(p.days); if (Object.keys(days).length) lsSet("ld_prices", JSON.stringify(p.days)); } catch (e) {}
   if (!days[today] || !days[tomorrow]) { var c2 = lsGet("ld_prices"); if (c2) try { var old = setDays(JSON.parse(c2)); [today, tomorrow].forEach(function (d) { if (!days[d] && old[d]) days[d] = old[d]; }); } catch (x) {} }
+  /* eigen gegevens meteen tonen, niet wachten op de reservebron */
+  S.days = days; render();
   /* reserve: rechtstreeks bij de bron, als het eigen bestand achterloopt */
   var need = []; if (!days[today]) need.push(today); if (!days[tomorrow] && bxl(Date.now()).h >= 13) need.push(tomorrow);
   if (need.length && Date.now() - S.lastDirect > 600000) { S.lastDirect = Date.now();
